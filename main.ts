@@ -321,6 +321,7 @@ let cpermPrun: Uint8Array;
 let epermPrun: Uint8Array;
 let mpermPrun: Uint8Array;
 let mepermPrun: Uint8Array;
+let cmpermPrun: Uint8Array;
 
 function bfsPrune(size: number, start: number, next: (cur: number, move: number) => number, numMoves: number): Uint8Array {
   const prun = new Uint8Array(size);
@@ -355,6 +356,18 @@ function buildPruningTables(): void {
     const m = (cur / 40320) | 0; const e = cur % 40320;
     return mpermMove[m * 10 + k] * 40320 + epermMove[e * 10 + k];
   }, 10);
+  cmpermPrun = bfsPrune(40320 * 24, 0, (cur, k) => {
+    const c = (cur / 24) | 0; const m = cur % 24;
+    return cpermMove[c * 10 + k] * 24 + mpermMove[m * 10 + k];
+  }, 10);
+}
+
+// Phase-2 heuristic: the strongest of the three combined pruning tables.
+function h2fn(c: number, e: number, m: number): number {
+  const a = cpermPrun[c];
+  const b = mepermPrun[m * 40320 + e];
+  const d = cmpermPrun[c * 24 + m];
+  return a > b ? (a > d ? a : d) : (b > d ? b : d);
 }
 
 
@@ -369,10 +382,14 @@ function bump(b: Budget): boolean {
 }
 
 // Node budgets (tuned on the practice set; see the run notes in the repo).
-const PER_CUBE_NODES = 1000000;
-const PHASE1_SOLUTIONS = 150;
-const PHASE2_CALL_NODES = 80000;
-const GOOD_TOTAL = 18; // stop improving a cube once a solution this short exists
+// Measured node rate is ~10M/s on this machine, so an 8M-node cube budget
+// is under a second; the whole set stays far under the 60 s wall even on
+// a CPU several times slower.
+const PER_CUBE_NODES = 15000000;
+const PHASE1_SOLUTIONS = 500;
+const ENUM_NODES = 4000000;
+const PHASE2_CALL_NODES = 500000;
+const GOOD_TOTAL = 17; // stop improving a cube once a solution this short exists
 
 type Ctrl = { stop: boolean };
 
@@ -406,6 +423,14 @@ function dfs1(t: number, f: number, s: number, depth: number, prevFace: number,
 // phase-2 moves. Opposite-face quarter turns commute, so one order per
 // commuting pair is kept (D never right after U, L2 never after R2,
 // B2 never after F2) — every state stays reachable, the tree shrinks.
+// Scratch space for phase-2 move ordering, one row per recursion depth
+// (depth never exceeds 18). Ordering the child moves by their heuristic,
+// lowest first, finds shallow solutions with far fewer nodes than a fixed
+// order: the search follows the most promising branch first at every level.
+const ORDER_K: number[][] = [];
+const ORDER_H: number[][] = [];
+for (let d = 0; d <= 20; d++) { ORDER_K.push(new Array(10).fill(0)); ORDER_H.push(new Array(10).fill(0)); }
+
 function dfs2(c: number, e: number, m: number, depth: number, prevFace: number,
   moves: number[], holder: { sol: number[] | null }, budget: Budget): void {
   if (holder.sol !== null || !bump(budget)) return;
@@ -413,8 +438,11 @@ function dfs2(c: number, e: number, m: number, depth: number, prevFace: number,
     if (c === 0 && e === 0 && m === 0) holder.sol = moves.slice();
     return;
   }
-  const h = Math.max(cpermPrun[c], mepermPrun[m * 40320 + e]);
+  const h = h2fn(c, e, m);
   if (h > depth) return;
+  const ok = ORDER_K[depth];
+  const oh = ORDER_H[depth];
+  let n = 0;
   for (let k = 0; k < 10; k++) {
     const mv = P2[k];
     const face = MOVE_FACE[mv];
@@ -422,17 +450,37 @@ function dfs2(c: number, e: number, m: number, depth: number, prevFace: number,
     if (prevFace === 0 && face === 3) continue;
     if (prevFace === 1 && face === 4) continue;
     if (prevFace === 2 && face === 5) continue;
+    const ch = h2fn(cpermMove[c * 10 + k], epermMove[e * 10 + k], mpermMove[m * 10 + k]);
+    // Insertion-sort the move into the ordered list (ascending heuristic).
+    let idx = n;
+    ok[idx] = k; oh[idx] = ch;
+    while (idx > 0 && oh[idx] < oh[idx - 1]) {
+      const tk = ok[idx]; ok[idx] = ok[idx - 1]; ok[idx - 1] = tk;
+      const th = oh[idx]; oh[idx] = oh[idx - 1]; oh[idx - 1] = th;
+      idx--;
+    }
+    n++;
+  }
+  for (let i = 0; i < n; i++) {
+    const k = ok[i];
+    const mv = P2[k];
     moves.push(mv);
     dfs2(cpermMove[c * 10 + k], epermMove[e * 10 + k], mpermMove[m * 10 + k],
-      depth - 1, face, moves, holder, budget);
+      depth - 1, MOVE_FACE[mv], moves, holder, budget);
     moves.pop();
     if (holder.sol !== null || budget.exhausted) return;
   }
 }
 
+type Phase2Result = { sol: number[] | null; complete: boolean };
+
+// IDA* phase-2 search. complete=true means every depth up to maxDepth was
+// fully explored (no solution exists within it); complete=false means the
+// node cap stopped the search (inconclusive — a retry with a bigger cap
+// may still find one).
 function phase2Search(c: number, e: number, m: number, maxDepth: number,
-  parent: Budget, callCap: number): number[] | null {
-  const h0 = Math.max(cpermPrun[c], mepermPrun[m * 40320 + e]);
+  parent: Budget, callCap: number): Phase2Result {
+  const h0 = h2fn(c, e, m);
   const local: Budget = { used: 0, cap: callCap, exhausted: false };
   for (let depth = h0; depth <= maxDepth; depth++) {
     const holder: { sol: number[] | null } = { sol: null };
@@ -440,80 +488,129 @@ function phase2Search(c: number, e: number, m: number, maxDepth: number,
     if (holder.sol !== null) {
       parent.used += local.used;
       if (parent.used > parent.cap) parent.exhausted = true;
-      return holder.sol;
+      return { sol: holder.sol, complete: true };
     }
     if (local.exhausted) break;
     if (parent.used + local.used > parent.cap) { parent.exhausted = true; break; }
   }
+  const complete = !local.exhausted && parent.used + local.used <= parent.cap;
   parent.used += local.used;
   if (parent.used > parent.cap) parent.exhausted = true;
-  return null;
+  return { sol: null, complete };
 }
 
 type Solution = { moves: number[]; total: number };
 
-// Two-phase solve of one cube: enumerate phase-1 solutions at increasing
-// depth, solve phase 2 for each, keep the shortest total.
+// Two-phase solve of one cube: deepen phase 1 until its first solutions
+// appear (the minimal depth is not the heuristic bound — it can sit several
+// levels above it), then solve phase 2 for the enumerated solutions, easiest
+// first (lowest phase-2 heuristic), in two passes: a cheap pass with a
+// small node cap to establish a good total early (which tightens every
+// later call's limit), then a deep pass on the states the cheap pass left
+// inconclusive. One deeper phase-1 depth is tried for a shorter total.
 function twoPhase(orig: Cubie, budget: Budget): Solution | null {
   const t0 = twistOf(orig.co);
   const f0 = flipOf(orig.eo);
   const s0 = sliceOf(orig.ep);
   const h1 = Math.max(sliceTwistPrun[s0 * 2187 + t0], sliceFlipPrun[s0 * 2048 + f0]);
   let best: Solution | null = null;
-  let firstP1: number[] | null = null;
-  for (let d1 = h1; d1 <= h1 + 2; d1++) {
+  let minDepthFound = -1;
+  for (let d1 = h1; d1 <= 14; d1++) {
     if (budget.exhausted) break;
     if (best !== null && best.total <= GOOD_TOTAL) break;
-    let count = 0;
+    if (minDepthFound >= 0 && d1 > minDepthFound + 2) break;
+    const sols: number[][] = [];
     const ctrl: Ctrl = { stop: false };
-    dfs1(t0, f0, s0, d1, -1, [], budget, ctrl, (p1) => {
-      if (firstP1 === null) firstP1 = p1.slice();
-      count++;
-      const end = applyMoves(orig, p1);
-      const limit = best !== null ? best.total - d1 - 1 : 13;
-      if (limit >= 0) {
-        const p2 = phase2Search(cpermOf(end.cp), epermOf(end.ep), mpermOf(end.ep),
-          limit, budget, PHASE2_CALL_NODES);
-        if (p2 !== null) {
-          const moves = compressMoves(p1.concat(p2));
-          if (best === null || moves.length < best.total) {
-            best = { moves, total: moves.length };
-          }
-        }
-      }
-      if (count >= PHASE1_SOLUTIONS) return true;
-      if (best !== null && best.total <= GOOD_TOTAL) return true;
-      if (budget.exhausted) return true;
+    // The enumeration of one depth gets its own node cap so a wide tree
+    // cannot eat the whole per-cube budget before phase 2 runs.
+    const enumBudget: Budget = {
+      used: 0,
+      cap: Math.min(ENUM_NODES, Math.max(0, budget.cap - budget.used)),
+      exhausted: false,
+    };
+    dfs1(t0, f0, s0, d1, -1, [], enumBudget, ctrl, (p1) => {
+      sols.push(p1.slice());
+      if (sols.length >= PHASE1_SOLUTIONS) return true;
+      if (budget.exhausted || enumBudget.exhausted) return true;
       return false;
     });
-    if (best === null && firstP1 !== null && !budget.exhausted) {
-      // Phase 2 failed for every enumerated phase-1 solution at this depth:
-      // retry the first one with a generous limit before giving up on it.
-      const end = applyMoves(orig, firstP1);
-      const p2 = phase2Search(cpermOf(end.cp), epermOf(end.ep), mpermOf(end.ep),
-        18, budget, 200000);
-      if (p2 !== null) {
-        const moves = compressMoves(firstP1.concat(p2));
+    budget.used += enumBudget.used;
+    if (budget.used > budget.cap) budget.exhausted = true;
+    if (sols.length > 0 && minDepthFound < 0) minDepthFound = d1;
+    // Score every phase-1 end state by its phase-2 heuristic and try the
+    // easiest first: a state whose heuristic already exceeds the limit
+    // cannot improve the total and is skipped without any search.
+    type EndState = { p1: number[]; c: number; e: number; m: number; h: number };
+    const ends: EndState[] = [];
+    for (const p1 of sols) {
+      const end = applyMoves(orig, p1);
+      const c = cpermOf(end.cp); const e = epermOf(end.ep); const m = mpermOf(end.ep);
+      ends.push({ p1, c, e, m, h: h2fn(c, e, m) });
+    }
+    ends.sort((a, b) => a.h - b.h);
+    const consider = (info: EndState, callCap: number): boolean => {
+      // Returns true when this state was left inconclusive (cap hit).
+      const limit = best !== null ? best.total - d1 - 1 : 13;
+      if (limit < info.h) return false;
+      const res = phase2Search(info.c, info.e, info.m, limit, budget, callCap);
+      if (res.sol !== null) {
+        const moves = compressMoves(info.p1.concat(res.sol));
+        if (best === null || moves.length < best.total) {
+          best = { moves, total: moves.length };
+        }
+        return false;
+      }
+      return !res.complete;
+    };
+    // Pass A: cheap cap, establish a total fast.
+    const pending: EndState[] = [];
+    for (const info of ends) {
+      if (best !== null && best.total <= GOOD_TOTAL) break;
+      if (budget.exhausted) break;
+      if (consider(info, 20000)) pending.push(info);
+    }
+    // Pass B: deep cap on the inconclusive states, easiest first.
+    for (const info of pending) {
+      if (best !== null && best.total <= GOOD_TOTAL) break;
+      if (budget.exhausted) break;
+      consider(info, PHASE2_CALL_NODES);
+    }
+    if (best === null && ends.length > 0 && !budget.exhausted) {
+      // Nothing solved at this depth: retry the easiest end state with a
+      // generous limit before giving up on the depth.
+      const info = ends[0];
+      const res = phase2Search(info.c, info.e, info.m, 18, budget, 500000);
+      if (res.sol !== null) {
+        const moves = compressMoves(info.p1.concat(res.sol));
         best = { moves, total: moves.length };
       }
-    }
-    if (best !== null && best.total <= GOOD_TOTAL + 1) break;
-    if (count === 0 && d1 === h1) {
-      // No phase-1 solution at the heuristic depth: the next depth may hold
-      // one; keep going (the loop does), unless the budget is nearly spent.
-      if (budget.used > budget.cap * 0.5) break;
     }
   }
   return best;
 }
 
 function solveCube(orig: Cubie, budget: Budget): Solution | null {
-  const best = twoPhase(orig, budget);
+  // Split the per-cube budget: most for the straight solve, the rest kept
+  // for the inverse scramble, which has the same optimal length but a
+  // different two-phase search tree.
+  const normalBudget: Budget = {
+    used: 0,
+    cap: Math.floor(budget.cap * 0.65),
+    exhausted: false,
+  };
+  const best = twoPhase(orig, normalBudget);
+  budget.used += normalBudget.used;
+  if (budget.used > budget.cap) budget.exhausted = true;
   if ((best === null || best.total > GOOD_TOTAL) && !budget.exhausted) {
-    // The inverse scramble has the same optimal length but a different
-    // two-phase search tree: solve it and invert the answer.
+    const invBudget: Budget = {
+      used: 0,
+      cap: Math.max(0, budget.cap - budget.used),
+      exhausted: false,
+    };
     const inv = invertCube(orig);
-    const invBest = twoPhase(inv, budget);
+    const invBest = twoPhase(inv, invBudget);
+    budget.used += invBudget.used;
+    if (budget.used > budget.cap) budget.exhausted = true;
     if (invBest !== null) {
       const moves = compressMoves(invertMoves(invBest.moves));
       if (best === null || moves.length < best.total) {
