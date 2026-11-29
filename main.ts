@@ -1,10 +1,13 @@
 // Rubik's Cube solver for make.fun — rubiks-cube-solver-01-run-20261129.
 // Kociemba two-phase algorithm, implemented from scratch in this file:
 // cubie model, coordinate move tables, pruning tables built at runtime by
-// breadth-first search, and iterative-deepening A* for both phases. No
-// library code, no precomputed tables shipped, no clock, no randomness:
-// every search limit is a node count, so two runs produce byte-identical
-// output. One run solves all 10 cubes of a set within the 60 s wall.
+// breadth-first search, and iterative-deepening A* for both phases. Each
+// cube is solved in all 24 whole-cube orientations (plus the inverse
+// scramble in the 6 axis orientations) and the shortest verified solution
+// is kept. No library code, no precomputed tables shipped, no clock, no
+// randomness: every search limit is a node count, so two runs produce
+// byte-identical output. One run solves all 10 cubes of a set in ~15 s,
+// within the 60 s wall.
 //
 // Usage: node main.ts  (reads $MAKEFUN_INPUT_DIR or /input, writes
 // $MAKEFUN_OUTPUT_DIR or /output, one solution.txt per instance id).
@@ -381,14 +384,18 @@ function bump(b: Budget): boolean {
   return true;
 }
 
-// Node budgets (tuned on the practice set; see the run notes in the repo).
-// Measured node rate is ~10M/s on this machine, so an 8M-node cube budget
-// is under a second; the whole set stays far under the 60 s wall even on
-// a CPU several times slower.
-const PER_CUBE_NODES = 15000000;
-const PHASE1_SOLUTIONS = 500;
-const ENUM_NODES = 4000000;
-const PHASE2_CALL_NODES = 500000;
+// Node budgets (tuned on the practice set; grade-local 2026-11-29:
+// 192 moves, score 677.315, ~15 s wall for the whole set).
+// Measured node rate is ~20M nodes/s on this machine. PER_CUBE_NODES is
+// the total per cube, split across orientations by solveCube (identity
+// 8M, inverse identity 5M, 5 other axes 3.5M each, 5 inverse axes 1.2M
+// each, 18 twists 0.5M each on leftover). Internal caps scale with the
+// orientation budget (enum 30%, deep phase-2 15%) so a thin orientation
+// cannot sink its whole budget into one enumeration or one call.
+const PER_CUBE_NODES = 30000000;
+const PHASE1_SOLUTIONS = 2000;
+const ENUM_NODES = 12000000;
+const PHASE2_CALL_NODES = 2000000;
 const GOOD_TOTAL = 17; // stop improving a cube once a solution this short exists
 
 type Ctrl = { stop: boolean };
@@ -507,7 +514,8 @@ type Solution = { moves: number[]; total: number };
 // first (lowest phase-2 heuristic), in two passes: a cheap pass with a
 // small node cap to establish a good total early (which tightens every
 // later call's limit), then a deep pass on the states the cheap pass left
-// inconclusive. One deeper phase-1 depth is tried for a shorter total.
+// inconclusive. Up to three deeper phase-1 depths are tried (a longer
+// phase 1 can give a shorter total, e.g. 12+6=18 < 10+11=21).
 function twoPhase(orig: Cubie, budget: Budget): Solution | null {
   const t0 = twistOf(orig.co);
   const f0 = flipOf(orig.eo);
@@ -518,14 +526,14 @@ function twoPhase(orig: Cubie, budget: Budget): Solution | null {
   for (let d1 = h1; d1 <= 14; d1++) {
     if (budget.exhausted) break;
     if (best !== null && best.total <= GOOD_TOTAL) break;
-    if (minDepthFound >= 0 && d1 > minDepthFound + 2) break;
+    if (minDepthFound >= 0 && d1 > minDepthFound + 3) break;
     const sols: number[][] = [];
     const ctrl: Ctrl = { stop: false };
     // The enumeration of one depth gets its own node cap so a wide tree
     // cannot eat the whole per-cube budget before phase 2 runs.
     const enumBudget: Budget = {
       used: 0,
-      cap: Math.min(ENUM_NODES, Math.max(0, budget.cap - budget.used)),
+      cap: Math.min(ENUM_NODES, Math.floor(budget.cap * 0.30), Math.max(0, budget.cap - budget.used)),
       exhausted: false,
     };
     dfs1(t0, f0, s0, d1, -1, [], enumBudget, ctrl, (p1) => {
@@ -562,24 +570,36 @@ function twoPhase(orig: Cubie, budget: Budget): Solution | null {
       }
       return !res.complete;
     };
-    // Pass A: cheap cap, establish a total fast.
+    // Pass A: cheap cap, establish a total fast. Bounded: only the most
+    // promising end states (lowest phase-2 heuristic) and at most ~30% of
+    // the orientation budget. With PHASE1_SOLUTIONS raised to 2000 an
+    // unbounded pass A would burn the whole budget on cheap tries.
+    const passAStart = budget.used;
+    const passACap = Math.floor(budget.cap * 0.30);
     const pending: EndState[] = [];
+    let triedA = 0;
     for (const info of ends) {
       if (best !== null && best.total <= GOOD_TOTAL) break;
       if (budget.exhausted) break;
+      if (triedA >= 200) break;
+      if (budget.used - passAStart >= passACap) break;
+      triedA++;
       if (consider(info, 20000)) pending.push(info);
     }
     // Pass B: deep cap on the inconclusive states, easiest first.
+    // The deep cap scales with the orientation budget so thin orientations
+    // cannot sink their whole budget into one phase-2 call.
+    const deepCap = Math.min(PHASE2_CALL_NODES, Math.max(20000, Math.floor(budget.cap * 0.15)));
     for (const info of pending) {
       if (best !== null && best.total <= GOOD_TOTAL) break;
       if (budget.exhausted) break;
-      consider(info, PHASE2_CALL_NODES);
+      consider(info, deepCap);
     }
     if (best === null && ends.length > 0 && !budget.exhausted) {
       // Nothing solved at this depth: retry the easiest end state with a
       // generous limit before giving up on the depth.
       const info = ends[0];
-      const res = phase2Search(info.c, info.e, info.m, 18, budget, 500000);
+      const res = phase2Search(info.c, info.e, info.m, 18, budget, Math.min(500000, Math.max(20000, Math.floor(budget.cap * 0.15))));
       if (res.sol !== null) {
         const moves = compressMoves(info.p1.concat(res.sol));
         best = { moves, total: moves.length };
@@ -589,32 +609,44 @@ function twoPhase(orig: Cubie, budget: Budget): Solution | null {
   return best;
 }
 
+// Attempt plan (P0-1 + P0-2): the identity orientation keeps a near-full
+// budget (it defines the baseline result), the inverse identity keeps its
+// proven budget, the other 5 axes get a solid share, the inverse axes a
+// smaller share, and the 18 remaining twists run only on leftover budget.
+// Every cap is a node count, so the run stays fully deterministic.
+type Attempt = { inverse: boolean; rot: number; cap: number };
+const ATTEMPTS: Attempt[] = (() => {
+  const list: Attempt[] = [];
+  list.push({ inverse: false, rot: 0, cap: 8000000 });
+  list.push({ inverse: true, rot: 0, cap: 5000000 });
+  for (let r = 1; r <= 5; r++) list.push({ inverse: false, rot: r, cap: 3500000 });
+  for (let r = 1; r <= 5; r++) list.push({ inverse: true, rot: r, cap: 1200000 });
+  for (let r = 6; r < 24; r++) list.push({ inverse: false, rot: r, cap: 500000 });
+  return list;
+})();
+
 function solveCube(orig: Cubie, budget: Budget): Solution | null {
-  // Split the per-cube budget: most for the straight solve, the rest kept
-  // for the inverse scramble, which has the same optimal length but a
-  // different two-phase search tree.
-  const normalBudget: Budget = {
-    used: 0,
-    cap: Math.floor(budget.cap * 0.65),
-    exhausted: false,
-  };
-  const best = twoPhase(orig, normalBudget);
-  budget.used += normalBudget.used;
-  if (budget.used > budget.cap) budget.exhausted = true;
-  if ((best === null || best.total > GOOD_TOTAL) && !budget.exhausted) {
-    const invBudget: Budget = {
-      used: 0,
-      cap: Math.max(0, budget.cap - budget.used),
-      exhausted: false,
-    };
-    const inv = invertCube(orig);
-    const invBest = twoPhase(inv, invBudget);
-    budget.used += invBudget.used;
+  const facelets = cubeToFacelets(orig);
+  const invFacelets = cubeToFacelets(invertCube(orig));
+  let best: Solution | null = null;
+  for (const a of ATTEMPTS) {
+    if (budget.exhausted) break;
+    if (best !== null && best.total <= GOOD_TOTAL) break;
+    const remaining = budget.cap - budget.used;
+    if (remaining <= 100000) break;
+    const cap = Math.min(a.cap, remaining);
+    const sub: Budget = { used: 0, cap, exhausted: false };
+    const src = a.inverse ? invFacelets : facelets;
+    const rc = faceletsToCube(relabelFacelets(src, ROTATIONS[a.rot].phi, ROTATIONS[a.rot].perm));
+    const s = twoPhase(rc, sub);
+    budget.used += sub.used;
     if (budget.used > budget.cap) budget.exhausted = true;
-    if (invBest !== null) {
-      const moves = compressMoves(invertMoves(invBest.moves));
-      if (best === null || moves.length < best.total) {
-        return { moves, total: moves.length };
+    if (s !== null) {
+      let moves = mapMovesBack(s.moves, ROTATIONS[a.rot].invPhi);
+      if (a.inverse) moves = compressMoves(invertMoves(moves));
+      // Safety: only accept a mapped solution our own model says solves.
+      if (moves.length > 0 && isSolved(applyMoves(orig, moves))) {
+        if (best === null || moves.length < best.total) best = { moves, total: moves.length };
       }
     }
   }
@@ -641,5 +673,103 @@ function main(): void {
       moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
   }
 }
+
+
+// ==================== rotation machinery (prototype for P0-1) ====================
+// Face direction vectors: U=+y, R=+x, F=+z, D=-y, L=-x, B=-z.
+const FACE_DIR = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+const OPP = [3, 4, 5, 0, 1, 2];
+
+function cross3(a: number[], b: number[]): number[] {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function faceOfDir(d: number[]): number {
+  for (let f = 0; f < 6; f++)
+    if (FACE_DIR[f][0] === d[0] && FACE_DIR[f][1] === d[1] && FACE_DIR[f][2] === d[2]) return f;
+  return -1;
+}
+
+// phi for (up=u, front=w): phi maps old face -> new face. The third axis is
+// fixed by the right-hand rule: dir(u) x dir(w) = dir(r) maps to R.
+function buildPhi(u: number, w: number): number[] {
+  const r = faceOfDir(cross3(FACE_DIR[u], FACE_DIR[w]));
+  const phi = new Array(6);
+  phi[u] = 0; phi[w] = 2; phi[r] = 1;
+  phi[OPP[u]] = 3; phi[OPP[w]] = 5; phi[OPP[r]] = 4;
+  return phi;
+}
+
+const cornerByFaces = new Map<string, number>();
+for (let i = 0; i < 8; i++) {
+  const fs = CORNER_FACELET[i].map((p) => (p / 9) | 0).sort((a, b) => a - b).join(',');
+  cornerByFaces.set(fs, i);
+}
+const edgeByFaces = new Map<string, number>();
+for (let i = 0; i < 12; i++) {
+  const fs = EDGE_FACELET[i].map((p) => (p / 9) | 0).sort((a, b) => a - b).join(',');
+  edgeByFaces.set(fs, i);
+}
+
+// Facelet position permutation for a rotation: a sticker on old face f moves
+// to new face phi[f]; within a corner/edge the facelet follows its face.
+function buildFaceletPerm(phi: number[]): number[] {
+  const perm = new Array(54).fill(-1);
+  for (let f = 0; f < 6; f++) perm[9 * f + 4] = 9 * phi[f] + 4;
+  for (let i = 0; i < 8; i++) {
+    const faces = CORNER_FACELET[i].map((p) => (p / 9) | 0);
+    const key = faces.map((f) => phi[f]).sort((a, b) => a - b).join(',');
+    const j = cornerByFaces.get(key) as number;
+    for (let n = 0; n < 3; n++) {
+      const tf = phi[faces[n]];
+      for (let m = 0; m < 3; m++)
+        if (((CORNER_FACELET[j][m] / 9) | 0) === tf) { perm[CORNER_FACELET[i][n]] = CORNER_FACELET[j][m]; break; }
+    }
+  }
+  for (let i = 0; i < 12; i++) {
+    const faces = EDGE_FACELET[i].map((p) => (p / 9) | 0);
+    const key = faces.map((f) => phi[f]).sort((a, b) => a - b).join(',');
+    const j = edgeByFaces.get(key) as number;
+    for (let n = 0; n < 2; n++) {
+      const tf = phi[faces[n]];
+      for (let m = 0; m < 2; m++)
+        if (((EDGE_FACELET[j][m] / 9) | 0) === tf) { perm[EDGE_FACELET[i][n]] = EDGE_FACELET[j][m]; break; }
+    }
+  }
+  return perm;
+}
+
+// Relabel a facelet string into a rotated frame: newStr[perm[p]] = phi(oldStr[p]).
+function relabelFacelets(s: string, phi: number[], perm: number[]): string {
+  const out = new Array(54);
+  for (let p = 0; p < 54; p++) out[perm[p]] = FACES[phi[FACES.indexOf(s[p])]];
+  return out.join('');
+}
+
+type Rotation = { phi: number[]; invPhi: number[]; perm: number[]; up: number; front: number };
+
+function buildRotations(): Rotation[] {
+  const axisFront: Record<number, number> = { 0: 2, 3: 2, 2: 0, 5: 0, 1: 2, 4: 2 };
+  const ordered: [number, number][] = [[0, 2]];
+  for (const u of [3, 2, 5, 1, 4]) ordered.push([u, axisFront[u]]);
+  for (let u = 0; u < 6; u++)
+    for (const w of [0, 1, 2, 3, 4, 5]) {
+      if (w === u || w === OPP[u]) continue;
+      if (ordered.some(([a, b]) => a === u && b === w)) continue;
+      ordered.push([u, w]);
+    }
+  return ordered.map(([u, w]) => {
+    const phi = buildPhi(u, w);
+    const invPhi = new Array(6);
+    for (let f = 0; f < 6; f++) invPhi[phi[f]] = f;
+    return { phi, invPhi, perm: buildFaceletPerm(phi), up: u, front: w };
+  });
+}
+
+const ROTATIONS: Rotation[] = buildRotations();
+
+function mapMovesBack(moves: number[], invPhi: number[]): number[] {
+  return compressMoves(moves.map((m) => invPhi[MOVE_FACE[m]] * 3 + (m % 3)));
+}
+
 
 main();
